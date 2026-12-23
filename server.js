@@ -18,6 +18,8 @@
 // and the websocket keeps it fresh after that.
 //
 // - No SKU cap and no expiry.
+// - If no new item has been requested for an hour, stored items are re-fetched
+//   one at a time (6 per minute), oldest first.
 
 const express = require("express");
 const WebSocket = require("ws");
@@ -30,6 +32,8 @@ const SNAPSHOT_URL = "https://backpack.tf/api/classifieds/listings/snapshot";
 
 const SEEDS_PER_MINUTE = 6;
 const SEED_WINDOW_MS = 60 * 1000;
+const IDLE_BEFORE_REFRESH_MS = 60 * 60 * 1000;
+let lastNewItemAt = Date.now();
 
 if (!process.env.DATABASE_URL) {
   console.error("DATABASE_URL is not set");
@@ -101,7 +105,8 @@ async function initDb() {
       data jsonb NOT NULL,
       position bigserial,
       PRIMARY KEY (sku, key)
-    );`);
+    );
+    ALTER TABLE proxy_skus ADD COLUMN IF NOT EXISTS synced_at bigint NOT NULL DEFAULT 0;`);
   const r = await pool.query("SELECT sku FROM proxy_skus");
   r.rows.forEach((row) => tracked.add(row.sku));
   console.log("loaded", tracked.size, "skus from database");
@@ -118,9 +123,10 @@ async function save(sku, entry) {
   try {
     await client.query("BEGIN");
     await client.query(
-      `INSERT INTO proxy_skus VALUES ($1, $2, $3)
-       ON CONFLICT (sku) DO UPDATE SET appid = EXCLUDED.appid, created_at = EXCLUDED.created_at`,
-      [sku, entry.appid, Math.floor(entry.createdAt)]);
+      `INSERT INTO proxy_skus (sku, appid, created_at, synced_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (sku) DO UPDATE SET appid = EXCLUDED.appid,
+         created_at = EXCLUDED.created_at, synced_at = EXCLUDED.synced_at`,
+      [sku, entry.appid, Math.floor(entry.createdAt), Date.now()]);
     await client.query("DELETE FROM proxy_listings WHERE sku = $1", [sku]);
     const rows = Array.from(entry.listings, ([key, l]) => toRow(sku, key, l));
     await client.query(INSERT_LISTINGS, [JSON.stringify(rows, clean)]);
@@ -178,9 +184,19 @@ function flush() {
   return writing;
 }
 
+function listingsToMap(list) {
+  const map = new Map();
+  list.forEach((l, i) => {
+    let key = listingKey(l);
+    if (map.has(key)) key = key + "#" + i;
+    map.set(key, l);
+  });
+  return map;
+}
+
 function skuOf(item) {
   if (!item) return null;
-  return item.marketName || item.name || item.baseName || null;
+  return item.name || item.marketName || item.baseName || null;
 }
 
 function queue(listing, gone) {
@@ -196,7 +212,24 @@ function queue(listing, gone) {
   });
 }
 
+// Socket items name the killstreak effect and sheen differently from snapshot
+// items. Add the snapshot-style attributes the pricer reads.
+function addKitAttributes(item) {
+  if (!item) return;
+  const attributes = Array.isArray(item.attributes) ? item.attributes : [];
+  const add = (defindex, value) => {
+    if (value != null && !attributes.some((a) => Number(a.defindex) === defindex)) {
+      attributes.push({ defindex, float_value: value });
+    }
+  };
+  add(2013, item.killstreaker && item.killstreaker.id);
+  add(2014, item.sheen && item.sheen.id);
+  add(2025, item.killstreakTier);
+  if (attributes.length) item.attributes = attributes;
+}
+
 function upsert(listing) {
+  addKitAttributes(listing.item);
   queue(listing, listing.status && listing.status !== "active");
 }
 
@@ -209,11 +242,55 @@ async function snapshotResponse(sku) {
   if (!meta.rows.length) return null;
   const r = await pool.query("SELECT data FROM proxy_listings WHERE sku = $1 ORDER BY position", [sku]);
   return {
-    listings: r.rows.map((row) => row.data),
+    // backpack.tf snapshots have no listing id, so leave it out
+    listings: r.rows.map(({ data: { id, ...listing } }) => listing),
     appid: meta.rows[0].appid,
     sku,
     createdAt: Number(meta.rows[0].created_at),
   };
+}
+
+// --- hourly-idle refresh ---
+
+async function fetchSnapshot(sku, appid) {
+  const url = new URL(SNAPSHOT_URL);
+  url.searchParams.set("token", BPTF_TOKEN);
+  url.searchParams.set("sku", sku);
+  url.searchParams.set("appid", String(appid));
+  return fetch(url, { signal: AbortSignal.timeout(20000) });
+}
+
+let refreshing = false;
+
+async function refreshOne() {
+  if (refreshing || !BPTF_TOKEN || Date.now() - lastNewItemAt < IDLE_BEFORE_REFRESH_MS) return;
+  pruneSeeds();
+  if (seedTimestamps.length >= SEEDS_PER_MINUTE) return;
+  refreshing = true;
+  let sku;
+  try {
+    const next = await pool.query("SELECT sku, appid FROM proxy_skus ORDER BY synced_at LIMIT 1");
+    if (!next.rows.length) return;
+    sku = next.rows[0].sku;
+    const appid = next.rows[0].appid;
+    seedTimestamps.push(Date.now());
+    const r = await fetchSnapshot(sku, appid);
+    if (!r.ok) throw new Error("upstream status " + r.status);
+    const body = await r.json();
+    if (!Array.isArray(body.listings)) throw new Error("upstream sent no listings");
+    await save(sku, {
+      appid,
+      createdAt: body.createdAt || Math.floor(Date.now() / 1000),
+      listings: listingsToMap(body.listings),
+    });
+    console.log("[REFRESH OK]", sku, "listings:", body.listings.length);
+  } catch (err) {
+    console.log("[REFRESH FAIL]", sku, err.message);
+    // send it to the back of the queue so one bad item cannot block the rest
+    if (sku) await pool.query("UPDATE proxy_skus SET synced_at = $2 WHERE sku = $1", [sku, Date.now()]).catch(() => {});
+  } finally {
+    refreshing = false;
+  }
 }
 
 // --- websocket ---
@@ -300,6 +377,7 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
     return res.status(503).json({ error: "no cache and no BPTF_TOKEN to seed" });
   }
 
+  lastNewItemAt = Date.now(); // pauses the refresh so new items get the slots
   pruneSeeds();
   if (seedTimestamps.length >= SEEDS_PER_MINUTE) {
     res.set("Retry-After", "60");
@@ -312,13 +390,8 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
   seedTimestamps.push(Date.now());
 
   try {
-    const url = new URL(SNAPSHOT_URL);
-    url.searchParams.set("token", BPTF_TOKEN);
-    url.searchParams.set("sku", sku);
-    url.searchParams.set("appid", String(appid));
-    const safeUrl = url.toString().replace(/token=[^&]+/, "token=REDACTED");
-    console.log("[SEED REQ]", safeUrl);
-    const r = await fetch(url);
+    console.log("[SEED REQ]", sku);
+    const r = await fetchSnapshot(sku, appid);
     if (!r.ok) {
       console.log("[SEED FAIL]", sku, "upstream status", r.status);
       // upstream error (including 429) — still a failed seed, tell pricer to wait and retry
@@ -346,20 +419,11 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
     // Store every listing backpack.tf returned. No status or id filtering here.
     // The pricer does its own filtering (own bots, bait, etc.).
     const entry = {
-      listings: new Map(),
+      listings: listingsToMap(listings),
       appid,
       sku,
       createdAt: body.createdAt || Math.floor(Date.now() / 1000),
-      lastAccess: Date.now(),
     };
-    listings.forEach((listing) => {
-      const key = listingKey(listing);
-      if (entry.listings.has(key)) {
-        entry.listings.set(key + "#" + entry.listings.size, listing);
-      } else {
-        entry.listings.set(key, listing);
-      }
-    });
     console.log("[SEED OK]", sku, "listings from upstream:", listings.length, "stored:", entry.listings.size);
     await save(sku, entry);
 
@@ -380,6 +444,7 @@ process.once("SIGTERM", async () => {
 initDb()
   .then(() => {
     connect();
+    setInterval(refreshOne, SEED_WINDOW_MS / SEEDS_PER_MINUTE);
     app.listen(PORT, () => {
       console.log("snapshot proxy listening on", PORT, "(database cache + 6/min seed limit)");
     });

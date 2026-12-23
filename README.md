@@ -21,6 +21,7 @@ Your pricer only needs its base URL pointed at this service. No other code chang
 
 - Tables `proxy_skus` and `proxy_listings` are created on first start.
 - Only SKUs that have been requested are stored. No SKU cap and no expiry.
+- After an hour with no new item, stored items are re-fetched one by one (6 per minute).
 - `/health` returns `{ ok, skus, seedsInLastMinute, rssMB, heapMB, ws }`.
 
 ## Deploy on Render (free, no card)
