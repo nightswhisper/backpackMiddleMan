@@ -243,37 +243,39 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
     return res.json(cached);
   }
 
-  // cache miss: wait for a seed slot, then seed
+  // cache miss: only seed if we have a free slot. Otherwise return a clear rate-limit signal.
   if (!BPTF_TOKEN) {
     return res.status(503).json({ error: "no cache and no BPTF_TOKEN to seed" });
   }
 
+  pruneSeeds();
+  if (seedTimestamps.length >= SEEDS_PER_MINUTE) {
+    res.set("Retry-After", "60");
+    return res.status(429).json({
+      error: "RATE_LIMIT",
+      retryAfterSeconds: 60,
+      message: "seed rate limit reached (6/min), wait 60 seconds and retry this same item"
+    });
+  }
+  seedTimestamps.push(Date.now());
+
   try {
-    let r;
-    let body;
-    for (let attempt = 1; attempt <= 10; attempt++) {
-      await waitForSeedSlot();
-      const url = new URL(SNAPSHOT_URL);
-      url.searchParams.set("token", BPTF_TOKEN);
-      url.searchParams.set("sku", sku);
-      url.searchParams.set("appid", String(appid));
-      r = await fetch(url);
-      if (r.status === 429) {
-        const retryAfter = parseInt(r.headers.get("retry-after") || "15", 10);
-        const waitMs = Math.max(20000, retryAfter * 1000);
-        console.log("upstream 429, waiting", waitMs, "ms before retry", attempt);
-        await new Promise(res => setTimeout(res, waitMs));
-        continue;
-      }
-      if (!r.ok) {
-        return res.status(r.status).json({ error: "upstream snapshot failed", status: r.status });
-      }
-      body = await r.json();
-      break;
+    const url = new URL(SNAPSHOT_URL);
+    url.searchParams.set("token", BPTF_TOKEN);
+    url.searchParams.set("sku", sku);
+    url.searchParams.set("appid", String(appid));
+    const r = await fetch(url);
+    if (!r.ok) {
+      // upstream error (including 429) — still a failed seed, tell pricer to wait and retry
+      res.set("Retry-After", "60");
+      return res.status(429).json({
+        error: "RATE_LIMIT",
+        retryAfterSeconds: 60,
+        message: "upstream seed failed, wait 60 seconds and retry this same item",
+        upstreamStatus: r.status
+      });
     }
-    if (!body) {
-      return res.status(429).json({ error: "upstream still rate limited after retries" });
-    }
+    const body = await r.json();
 
     const entry = {
       listings: new Map(),
