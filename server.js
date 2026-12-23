@@ -75,13 +75,33 @@ function filePath(sku) {
   return path.join(DATA_DIR, safeName(sku) + ".json");
 }
 
+function listingKey(l) {
+  if (!l) return "empty";
+  if (l.id != null && l.id !== "") return "id:" + String(l.id);
+  // Snapshot listings often have no id. Key them by content so they do not collapse.
+  const c = l.currencies ? JSON.stringify(l.currencies) : "";
+  return ["fp", l.steamid || "", l.intent || "", l.timestamp || "", l.price || "", l.bump || "", c].join("|");
+}
+
+function listingsToMap(list) {
+  const map = new Map();
+  (list || []).forEach((l, i) => {
+    let key = listingKey(l);
+    if (map.has(key)) key = key + "#" + i;
+    map.set(key, l);
+  });
+  return map;
+}
+
 function load(sku) {
   const p = filePath(sku);
   if (!fs.existsSync(p)) return null;
   try {
     const raw = fs.readFileSync(p, "utf8");
     const entry = JSON.parse(raw);
-    entry.listings = new Map((entry.listings || []).map(l => [l.id, l]));
+    // v1 files were rewritten with every listing collapsed onto id=undefined.
+    if (entry.v !== 2) return null;
+    entry.listings = listingsToMap(entry.listings);
     return entry;
   } catch (err) {
     console.error("load failed", sku, err.message);
@@ -91,6 +111,7 @@ function load(sku) {
 
 function save(sku, entry) {
   const toWrite = {
+    v: 2,
     sku: entry.sku,
     appid: entry.appid,
     createdAt: entry.createdAt,
@@ -110,10 +131,11 @@ function upsert(listing) {
   if (!sku) return;
   const entry = load(sku);
   if (!entry) return;
+  const key = listingKey(listing);
   if (listing.status && listing.status !== "active") {
-    entry.listings.delete(listing.id);
+    entry.listings.delete(key);
   } else {
-    entry.listings.set(listing.id, listing);
+    entry.listings.set(key, listing);
   }
   save(sku, entry);
 }
@@ -123,7 +145,7 @@ function remove(listing) {
   if (!sku) return;
   const entry = load(sku);
   if (!entry) return;
-  entry.listings.delete(listing.id);
+  entry.listings.delete(listingKey(listing));
   save(sku, entry);
 }
 
@@ -305,9 +327,13 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
       createdAt: body.createdAt || Math.floor(Date.now() / 1000),
       lastAccess: Date.now(),
     };
-    listings.forEach((listing, i) => {
-      const key = listing.id != null ? String(listing.id) : ("idx-" + i);
-      entry.listings.set(key, listing);
+    listings.forEach((listing) => {
+      const key = listingKey(listing);
+      if (entry.listings.has(key)) {
+        entry.listings.set(key + "#" + entry.listings.size, listing);
+      } else {
+        entry.listings.set(key, listing);
+      }
     });
     console.log("[SEED OK]", sku, "listings from upstream:", listings.length, "stored:", entry.listings.size);
     save(sku, entry);
