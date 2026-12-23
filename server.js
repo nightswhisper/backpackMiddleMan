@@ -1,14 +1,23 @@
 // backpack.tf snapshot proxy
 //
 // Keeps one websocket open to wss://ws.backpack.tf/events.
-// Caches active listings by the same SKU string the snapshot API uses.
+// Caches active listings on DISK (one JSON file per SKU) so memory stays flat
+// on Render free (512 MB). Only SKUs that have been requested are stored.
+//
 // GET /api/classifieds/listings/snapshot?sku=...&appid=440 returns the
 // same JSON shape as backpack.tf, so your pricer only needs a URL change.
 //
-// On the first request for a SKU the cache is empty, so the service
-// fetches once from the real snapshot API (using BPTF_TOKEN), stores it,
-// and the websocket keeps it fresh after that.
+// On the first request for a SKU the file does not exist, so the service
+// fetches once from the real snapshot API (using BPTF_TOKEN), writes the file,
+// and the websocket keeps that file fresh after that.
+//
+// Memory control:
+// - Almost nothing is kept in RAM. Data lives in ./data/<sku>.json
+// - SKUs not touched for EVICT_AFTER_MS have their file deleted.
+// - Hard cap of MAX_SKUS; oldest files are deleted first.
 
+const fs = require("fs");
+const path = require("path");
 const express = require("express");
 const WebSocket = require("ws");
 
@@ -17,42 +26,80 @@ const BPTF_TOKEN = process.env.BPTF_TOKEN || "";
 const WS_URL = "wss://ws.backpack.tf/events";
 const SNAPSHOT_URL = "https://backpack.tf/api/classifieds/listings/snapshot";
 
-// sku -> { listings: Map<id, listing>, appid, sku, createdAt }
-const cache = new Map();
+const DATA_DIR = path.join(__dirname, "data");
+const MAX_SKUS = 400;
+const EVICT_AFTER_MS = 6 * 60 * 60 * 1000; // 6 hours
+const EVICT_INTERVAL_MS = 5 * 60 * 1000;
+
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function safeName(sku) {
+  // make a filesystem-safe name
+  return encodeURIComponent(sku).replace(/%/g, "_");
+}
+
+function filePath(sku) {
+  return path.join(DATA_DIR, safeName(sku) + ".json");
+}
+
+function load(sku) {
+  const p = filePath(sku);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const raw = fs.readFileSync(p, "utf8");
+    const entry = JSON.parse(raw);
+    // listings stored as array; convert to Map only while in use
+    entry.listings = new Map((entry.listings || []).map(l => [l.id, l]));
+    return entry;
+  } catch (err) {
+    console.error("load failed", sku, err.message);
+    return null;
+  }
+}
+
+function save(sku, entry) {
+  const toWrite = {
+    sku: entry.sku,
+    appid: entry.appid,
+    createdAt: entry.createdAt,
+    lastAccess: entry.lastAccess || Date.now(),
+    listings: Array.from(entry.listings.values()),
+  };
+  fs.writeFileSync(filePath(sku), JSON.stringify(toWrite));
+}
 
 function skuOf(item) {
   if (!item) return null;
-  // snapshot SKU is the name as it appears on the stats page.
-  // websocket item usually carries marketName or name.
   return item.marketName || item.name || item.baseName || null;
 }
 
 function upsert(listing) {
   const sku = skuOf(listing && listing.item);
   if (!sku) return;
-  let entry = cache.get(sku);
-  if (!entry) {
-    entry = { listings: new Map(), appid: listing.appid || 440, sku, createdAt: Math.floor(Date.now() / 1000) };
-    cache.set(sku, entry);
-  }
-  // keep only active listings
+  const entry = load(sku);
+  if (!entry) return; // only update SKUs we have already requested
   if (listing.status && listing.status !== "active") {
     entry.listings.delete(listing.id);
-    return;
+  } else {
+    entry.listings.set(listing.id, listing);
   }
-  entry.listings.set(listing.id, listing);
+  save(sku, entry);
 }
 
 function remove(listing) {
   const sku = skuOf(listing && listing.item);
   if (!sku) return;
-  const entry = cache.get(sku);
-  if (entry) entry.listings.delete(listing.id);
+  const entry = load(sku);
+  if (!entry) return;
+  entry.listings.delete(listing.id);
+  save(sku, entry);
 }
 
 function snapshotResponse(sku) {
-  const entry = cache.get(sku);
+  const entry = load(sku);
   if (!entry) return null;
+  entry.lastAccess = Date.now();
+  save(sku, entry);
   return {
     listings: Array.from(entry.listings.values()),
     appid: entry.appid,
@@ -60,6 +107,41 @@ function snapshotResponse(sku) {
     createdAt: entry.createdAt,
   };
 }
+
+function evict() {
+  const now = Date.now();
+  const files = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json"));
+  const entries = [];
+  for (const f of files) {
+    try {
+      const raw = fs.readFileSync(path.join(DATA_DIR, f), "utf8");
+      const e = JSON.parse(raw);
+      entries.push({ file: f, lastAccess: e.lastAccess || 0, sku: e.sku });
+    } catch {}
+  }
+  // drop old
+  for (const e of entries) {
+    if (now - e.lastAccess > EVICT_AFTER_MS) {
+      fs.unlinkSync(path.join(DATA_DIR, e.file));
+    }
+  }
+  // hard cap
+  const remaining = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json"));
+  if (remaining.length > MAX_SKUS) {
+    const withTime = remaining.map(f => {
+      try {
+        const e = JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), "utf8"));
+        return { file: f, lastAccess: e.lastAccess || 0 };
+      } catch { return { file: f, lastAccess: 0 }; }
+    }).sort((a, b) => a.lastAccess - b.lastAccess);
+    const toDrop = withTime.slice(0, remaining.length - MAX_SKUS);
+    for (const d of toDrop) fs.unlinkSync(path.join(DATA_DIR, d.file));
+  }
+  const left = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json")).length;
+  if (left > 0) console.log("disk cache", left, "skus");
+}
+
+setInterval(evict, EVICT_INTERVAL_MS);
 
 // --- websocket ---
 
@@ -107,7 +189,15 @@ connect();
 const app = express();
 
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, skus: cache.size, ws: ws && ws.readyState === WebSocket.OPEN ? "open" : "closed" });
+  const mem = process.memoryUsage();
+  const skus = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json")).length;
+  res.json({
+    ok: true,
+    skus,
+    rssMB: Math.round(mem.rss / 1024 / 1024),
+    heapMB: Math.round(mem.heapUsed / 1024 / 1024),
+    ws: ws && ws.readyState === WebSocket.OPEN ? "open" : "closed",
+  });
 });
 
 app.get("/api/classifieds/listings/snapshot", async (req, res) => {
@@ -118,7 +208,7 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
   const cached = snapshotResponse(sku);
   if (cached) return res.json(cached);
 
-  // cache miss: seed from the real API once, then the websocket keeps it fresh
+  // cache miss: seed from the real API once, then the websocket keeps the file fresh
   if (!BPTF_TOKEN) {
     return res.status(503).json({ error: "no cache and no BPTF_TOKEN to seed" });
   }
@@ -131,13 +221,22 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
     const r = await fetch(url);
     if (!r.ok) return res.status(r.status).json({ error: "upstream snapshot failed", status: r.status });
     const body = await r.json();
-    // store every listing from the seed so later websocket updates have a base
+
+    const entry = {
+      listings: new Map(),
+      appid,
+      sku,
+      createdAt: body.createdAt || Math.floor(Date.now() / 1000),
+      lastAccess: Date.now(),
+    };
     const listings = body.listings || [];
-    for (const listing of listings) upsert(listing);
-    // mark the entry so we don't re-seed
-    if (!cache.has(sku)) {
-      cache.set(sku, { listings: new Map(), appid, sku, createdAt: body.createdAt || Math.floor(Date.now() / 1000) });
+    for (const listing of listings) {
+      if (!listing.status || listing.status === "active") {
+        entry.listings.set(listing.id, listing);
+      }
     }
+    save(sku, entry);
+
     return res.json(snapshotResponse(sku) || body);
   } catch (err) {
     console.error("seed failed", err.message);
@@ -146,5 +245,5 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log("snapshot proxy listening on", PORT);
+  console.log("snapshot proxy listening on", PORT, "(disk cache in", DATA_DIR + ")");
 });
