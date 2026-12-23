@@ -237,11 +237,16 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
   const appid = Number(req.query.appid) || 440;
   if (!sku) return res.status(400).json({ error: "missing sku" });
 
+  console.log("[req]", sku);
+
   const cached = snapshotResponse(sku);
   if (cached) {
+    const n = (cached.listings || []).length;
+    console.log("[HIT]", sku, "listings:", n);
     res.set("X-Cache", "HIT");
     return res.json(cached);
   }
+  console.log("[MISS]", sku, "will seed");
 
   // cache miss: only seed if we have a free slot. Otherwise return a clear rate-limit signal.
   if (!BPTF_TOKEN) {
@@ -264,8 +269,11 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
     url.searchParams.set("token", BPTF_TOKEN);
     url.searchParams.set("sku", sku);
     url.searchParams.set("appid", String(appid));
+    const safeUrl = url.toString().replace(/token=[^&]+/, "token=REDACTED");
+    console.log("[SEED REQ]", safeUrl);
     const r = await fetch(url);
     if (!r.ok) {
+      console.log("[SEED FAIL]", sku, "upstream status", r.status);
       // upstream error (including 429) — still a failed seed, tell pricer to wait and retry
       res.set("Retry-After", "60");
       return res.status(429).json({
@@ -276,6 +284,14 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
       });
     }
     const body = await r.json();
+    const listings = body.listings || [];
+    const sample = listings.slice(0, 3).map(l => ({
+      intent: l.intent,
+      price: l.price,
+      currencies: l.currencies,
+      steamid: l.steamid
+    }));
+    console.log("[SEED RESP]", sku, "upstream listings:", listings.length, "sample:", JSON.stringify(sample));
 
     const entry = {
       listings: new Map(),
@@ -284,12 +300,12 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
       createdAt: body.createdAt || Math.floor(Date.now() / 1000),
       lastAccess: Date.now(),
     };
-    const listings = body.listings || [];
     for (const listing of listings) {
       if (!listing.status || listing.status === "active") {
         entry.listings.set(listing.id, listing);
       }
     }
+    console.log("[SEED OK]", sku, "listings from upstream:", listings.length, "active stored:", entry.listings.size);
     save(sku, entry);
 
     res.set("X-Cache", "MISS");
