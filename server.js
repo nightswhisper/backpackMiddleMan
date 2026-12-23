@@ -7,6 +7,12 @@
 // GET /api/classifieds/listings/snapshot?sku=...&appid=440 returns the
 // same JSON shape as backpack.tf, so your pricer only needs a URL change.
 //
+// Rate limiting:
+// - Cache hits are unlimited and instant.
+// - Cache misses (seeds from real backpack.tf) are limited to 6 per minute.
+//   If the limit is hit, the request WAITS until a seed slot is free,
+//   then seeds and returns. The pricer just sees a slower response.
+//
 // On the first request for a SKU the file does not exist, so the service
 // fetches once from the real snapshot API (using BPTF_TOKEN), writes the file,
 // and the websocket keeps that file fresh after that.
@@ -31,10 +37,37 @@ const MAX_SKUS = 400;
 const EVICT_AFTER_MS = 6 * 60 * 60 * 1000; // 6 hours
 const EVICT_INTERVAL_MS = 5 * 60 * 1000;
 
+const SEEDS_PER_MINUTE = 6;
+const SEED_WINDOW_MS = 60 * 1000;
+
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
+// --- seed rate limiter (simple sliding window) ---
+const seedTimestamps = [];
+
+function pruneSeeds() {
+  const cutoff = Date.now() - SEED_WINDOW_MS;
+  while (seedTimestamps.length && seedTimestamps[0] < cutoff) {
+    seedTimestamps.shift();
+  }
+}
+
+async function waitForSeedSlot() {
+  while (true) {
+    pruneSeeds();
+    if (seedTimestamps.length < SEEDS_PER_MINUTE) {
+      seedTimestamps.push(Date.now());
+      return;
+    }
+    // wait until the oldest seed falls out of the window
+    const waitMs = Math.max(100, seedTimestamps[0] + SEED_WINDOW_MS - Date.now() + 50);
+    await new Promise(r => setTimeout(r, waitMs));
+  }
+}
+
+// --- disk helpers ---
+
 function safeName(sku) {
-  // make a filesystem-safe name
   return encodeURIComponent(sku).replace(/%/g, "_");
 }
 
@@ -48,7 +81,6 @@ function load(sku) {
   try {
     const raw = fs.readFileSync(p, "utf8");
     const entry = JSON.parse(raw);
-    // listings stored as array; convert to Map only while in use
     entry.listings = new Map((entry.listings || []).map(l => [l.id, l]));
     return entry;
   } catch (err) {
@@ -77,7 +109,7 @@ function upsert(listing) {
   const sku = skuOf(listing && listing.item);
   if (!sku) return;
   const entry = load(sku);
-  if (!entry) return; // only update SKUs we have already requested
+  if (!entry) return;
   if (listing.status && listing.status !== "active") {
     entry.listings.delete(listing.id);
   } else {
@@ -119,13 +151,11 @@ function evict() {
       entries.push({ file: f, lastAccess: e.lastAccess || 0, sku: e.sku });
     } catch {}
   }
-  // drop old
   for (const e of entries) {
     if (now - e.lastAccess > EVICT_AFTER_MS) {
       fs.unlinkSync(path.join(DATA_DIR, e.file));
     }
   }
-  // hard cap
   const remaining = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json"));
   if (remaining.length > MAX_SKUS) {
     const withTime = remaining.map(f => {
@@ -191,9 +221,11 @@ const app = express();
 app.get("/health", (_req, res) => {
   const mem = process.memoryUsage();
   const skus = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json")).length;
+  pruneSeeds();
   res.json({
     ok: true,
     skus,
+    seedsInLastMinute: seedTimestamps.length,
     rssMB: Math.round(mem.rss / 1024 / 1024),
     heapMB: Math.round(mem.heapUsed / 1024 / 1024),
     ws: ws && ws.readyState === WebSocket.OPEN ? "open" : "closed",
@@ -206,21 +238,42 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
   if (!sku) return res.status(400).json({ error: "missing sku" });
 
   const cached = snapshotResponse(sku);
-  if (cached) return res.json(cached);
+  if (cached) {
+    res.set("X-Cache", "HIT");
+    return res.json(cached);
+  }
 
-  // cache miss: seed from the real API once, then the websocket keeps the file fresh
+  // cache miss: wait for a seed slot, then seed
   if (!BPTF_TOKEN) {
     return res.status(503).json({ error: "no cache and no BPTF_TOKEN to seed" });
   }
 
   try {
-    const url = new URL(SNAPSHOT_URL);
-    url.searchParams.set("token", BPTF_TOKEN);
-    url.searchParams.set("sku", sku);
-    url.searchParams.set("appid", String(appid));
-    const r = await fetch(url);
-    if (!r.ok) return res.status(r.status).json({ error: "upstream snapshot failed", status: r.status });
-    const body = await r.json();
+    let r;
+    let body;
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      await waitForSeedSlot();
+      const url = new URL(SNAPSHOT_URL);
+      url.searchParams.set("token", BPTF_TOKEN);
+      url.searchParams.set("sku", sku);
+      url.searchParams.set("appid", String(appid));
+      r = await fetch(url);
+      if (r.status === 429) {
+        const retryAfter = parseInt(r.headers.get("retry-after") || "15", 10);
+        const waitMs = Math.max(20000, retryAfter * 1000);
+        console.log("upstream 429, waiting", waitMs, "ms before retry", attempt);
+        await new Promise(res => setTimeout(res, waitMs));
+        continue;
+      }
+      if (!r.ok) {
+        return res.status(r.status).json({ error: "upstream snapshot failed", status: r.status });
+      }
+      body = await r.json();
+      break;
+    }
+    if (!body) {
+      return res.status(429).json({ error: "upstream still rate limited after retries" });
+    }
 
     const entry = {
       listings: new Map(),
@@ -237,6 +290,7 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
     }
     save(sku, entry);
 
+    res.set("X-Cache", "MISS");
     return res.json(snapshotResponse(sku) || body);
   } catch (err) {
     console.error("seed failed", err.message);
@@ -245,5 +299,5 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log("snapshot proxy listening on", PORT, "(disk cache in", DATA_DIR + ")");
+  console.log("snapshot proxy listening on", PORT, "(disk cache + 6/min seed limit)");
 });

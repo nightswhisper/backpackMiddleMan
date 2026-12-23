@@ -5,8 +5,17 @@ A tiny service that:
 1. Holds one websocket open to `wss://ws.backpack.tf/events`.
 2. Caches active listings on **disk** (one JSON file per SKU in `./data/`) so memory stays flat.
 3. Answers `GET /api/classifieds/listings/snapshot?sku=...&appid=440` with the same JSON shape backpack.tf returns.
+4. Rate-limits its own seeds to 6 per minute. Cache hits are unlimited.
 
 Your pricer only needs its base URL pointed at this service. No other code changes.
+
+## Rate limiting
+
+- Cache hit (SKU already on disk) → instant, no limit. Response has `X-Cache: HIT`.
+- Cache miss (needs real backpack.tf seed) → limited to 6 per minute.
+  If the limit is hit, the request **waits** until a seed slot is free, then seeds and returns.
+  Your pricer just sees a slower response; it does not get an error.
+  Response has `X-Cache: MISS`.
 
 ## Memory control (Render free 512 MB)
 
@@ -14,9 +23,7 @@ Your pricer only needs its base URL pointed at this service. No other code chang
 - Only SKUs that have been requested are stored.
 - SKUs not requested for 6 hours have their file deleted.
 - Hard cap of 400 SKUs; oldest files are deleted first.
-- `/health` returns `{ ok, skus, rssMB, heapMB, ws }` so you can watch memory.
-
-This keeps the process well under 512 MB even on a free instance.
+- `/health` returns `{ ok, skus, seedsInLastMinute, rssMB, heapMB, ws }`.
 
 ## Deploy on Render (free, no card)
 
@@ -30,10 +37,8 @@ This keeps the process well under 512 MB even on a free instance.
    - **Instance type**: Free
 5. Add one environment variable:
    - Key: `BPTF_TOKEN`
-   - Value: your backpack.tf user token (the same one your pricer uses today)
+   - Value: your backpack.tf user token
 6. Deploy. When the logs say `websocket open` and `snapshot proxy listening`, it is ready.
-
-Render free stays awake because the backpack.tf socket is constantly sending messages. You get 750 free hours a month, which is enough for one always-on service.
 
 ## Point the pricer at it
 
@@ -49,10 +54,9 @@ to:
 https://YOUR-SERVICE.onrender.com/api/classifieds/listings/snapshot
 ```
 
-Everything else (query params, response parsing) stays the same.
+Everything else stays the same. You can run the pricer at a high speed (e.g. 30/min); the proxy will protect the real 6/min limit.
 
 ## Notes
 
-- The first request for a SKU is a cache miss. The service calls the real snapshot API once (using your token), writes the file, and the websocket keeps that file updated after that.
-- If the service restarts, the `./data` folder is empty (Render free disk is ephemeral) and the next request for each SKU seeds again. That is fine; it just uses a few of your 6/min snapshot calls.
-- `/health` shows current SKU count and memory usage.
+- If the service restarts, the `./data` folder is empty (Render free disk is ephemeral) and the next request for each SKU seeds again.
+- `/health` shows current SKU count, seeds used in the last minute, and memory.
