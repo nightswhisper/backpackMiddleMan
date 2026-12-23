@@ -19,8 +19,8 @@
 //
 // Memory control:
 // - Almost nothing is kept in RAM. Data lives in ./data/<sku>.json
-// - SKUs not touched for EVICT_AFTER_MS have their file deleted.
-// - Hard cap of MAX_SKUS; oldest files are deleted first.
+// - No SKU cap and no expiry. A requested SKU stays on disk and the
+//   websocket keeps its listings current.
 
 const fs = require("fs");
 const path = require("path");
@@ -33,9 +33,6 @@ const WS_URL = "wss://ws.backpack.tf/events";
 const SNAPSHOT_URL = "https://backpack.tf/api/classifieds/listings/snapshot";
 
 const DATA_DIR = path.join(__dirname, "data");
-const MAX_SKUS = 400;
-const EVICT_AFTER_MS = 6 * 60 * 60 * 1000; // 6 hours
-const EVICT_INTERVAL_MS = 5 * 60 * 1000;
 
 const SEEDS_PER_MINUTE = 6;
 const SEED_WINDOW_MS = 60 * 1000;
@@ -161,39 +158,6 @@ function snapshotResponse(sku) {
     createdAt: entry.createdAt,
   };
 }
-
-function evict() {
-  const now = Date.now();
-  const files = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json"));
-  const entries = [];
-  for (const f of files) {
-    try {
-      const raw = fs.readFileSync(path.join(DATA_DIR, f), "utf8");
-      const e = JSON.parse(raw);
-      entries.push({ file: f, lastAccess: e.lastAccess || 0, sku: e.sku });
-    } catch {}
-  }
-  for (const e of entries) {
-    if (now - e.lastAccess > EVICT_AFTER_MS) {
-      fs.unlinkSync(path.join(DATA_DIR, e.file));
-    }
-  }
-  const remaining = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json"));
-  if (remaining.length > MAX_SKUS) {
-    const withTime = remaining.map(f => {
-      try {
-        const e = JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), "utf8"));
-        return { file: f, lastAccess: e.lastAccess || 0 };
-      } catch { return { file: f, lastAccess: 0 }; }
-    }).sort((a, b) => a.lastAccess - b.lastAccess);
-    const toDrop = withTime.slice(0, remaining.length - MAX_SKUS);
-    for (const d of toDrop) fs.unlinkSync(path.join(DATA_DIR, d.file));
-  }
-  const left = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json")).length;
-  if (left > 0) console.log("disk cache", left, "skus");
-}
-
-setInterval(evict, EVICT_INTERVAL_MS);
 
 // --- websocket ---
 
