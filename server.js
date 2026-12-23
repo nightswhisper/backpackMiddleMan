@@ -1,8 +1,8 @@
 // backpack.tf snapshot proxy
 //
 // Keeps one websocket open to wss://ws.backpack.tf/events.
-// Caches active listings on DISK (one JSON file per SKU) so memory stays flat
-// on Render free (512 MB). Only SKUs that have been requested are stored.
+// Caches active listings in POSTGRES so they survive restarts. Only SKUs that
+// have been requested are stored.
 //
 // GET /api/classifieds/listings/snapshot?sku=...&appid=440 returns the
 // same JSON shape as backpack.tf, so your pricer only needs a URL change.
@@ -13,31 +13,34 @@
 //   If the limit is hit, the request WAITS until a seed slot is free,
 //   then seeds and returns. The pricer just sees a slower response.
 //
-// On the first request for a SKU the file does not exist, so the service
-// fetches once from the real snapshot API (using BPTF_TOKEN), writes the file,
-// and the websocket keeps that file fresh after that.
+// On the first request for a SKU nothing is stored yet, so the service
+// fetches once from the real snapshot API (using BPTF_TOKEN), saves it,
+// and the websocket keeps it fresh after that.
 //
-// Memory control:
-// - Almost nothing is kept in RAM. Data lives in ./data/<sku>.json
-// - No SKU cap and no expiry. A requested SKU stays on disk and the
-//   websocket keeps its listings current.
+// - No SKU cap and no expiry.
 
-const fs = require("fs");
-const path = require("path");
 const express = require("express");
 const WebSocket = require("ws");
+const { Pool } = require("pg");
 
 const PORT = process.env.PORT || 10000;
 const BPTF_TOKEN = process.env.BPTF_TOKEN || "";
 const WS_URL = "wss://ws.backpack.tf/events";
 const SNAPSHOT_URL = "https://backpack.tf/api/classifieds/listings/snapshot";
 
-const DATA_DIR = path.join(__dirname, "data");
-
 const SEEDS_PER_MINUTE = 6;
 const SEED_WINDOW_MS = 60 * 1000;
 
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!process.env.DATABASE_URL) {
+  console.error("DATABASE_URL is not set");
+  process.exit(1);
+}
+// Aiven signs with its own CA. This makes pg treat sslmode=require the way psql
+// does (encrypted, certificate not verified) instead of rejecting it.
+const dbUrl = new URL(process.env.DATABASE_URL);
+if (dbUrl.searchParams.get("sslmode") === "require") dbUrl.searchParams.set("uselibpqcompat", "true");
+const pool = new Pool({ connectionString: dbUrl.toString(), max: 3 });
+pool.on("error", (err) => console.error("db pool error", err.message));
 
 // --- seed rate limiter (simple sliding window) ---
 const seedTimestamps = [];
@@ -62,15 +65,7 @@ async function waitForSeedSlot() {
   }
 }
 
-// --- disk helpers ---
-
-function safeName(sku) {
-  return encodeURIComponent(sku).replace(/%/g, "_");
-}
-
-function filePath(sku) {
-  return path.join(DATA_DIR, safeName(sku) + ".json");
-}
+// --- database helpers ---
 
 function listingKey(l) {
   if (!l) return "empty";
@@ -80,42 +75,107 @@ function listingKey(l) {
   return ["fp", l.steamid || "", l.intent || "", l.timestamp || "", l.price || "", l.bump || "", c].join("|");
 }
 
-function listingsToMap(list) {
-  const map = new Map();
-  (list || []).forEach((l, i) => {
-    let key = listingKey(l);
-    if (map.has(key)) key = key + "#" + i;
-    map.set(key, l);
-  });
-  return map;
+const tracked = new Set(); // SKUs in the database, so other events cost no query
+let pending = new Map();   // socket changes not yet written
+let writing = null;
+
+// Postgres rejects NUL characters and broken surrogate pairs.
+function clean(_k, v) {
+  return typeof v === "string" ? v.replace(/\u0000/g, "").toWellFormed() : v;
 }
 
-function load(sku) {
-  const p = filePath(sku);
-  if (!fs.existsSync(p)) return null;
+function toRow(sku, key, listing) {
+  return { sku, key: clean("", key), data: listing };
+}
+
+async function initDb() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS proxy_skus (
+      sku text PRIMARY KEY,
+      appid integer NOT NULL,
+      created_at bigint NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS proxy_listings (
+      sku text NOT NULL,
+      key text NOT NULL,
+      data jsonb NOT NULL,
+      position bigserial,
+      PRIMARY KEY (sku, key)
+    );`);
+  const r = await pool.query("SELECT sku FROM proxy_skus");
+  r.rows.forEach((row) => tracked.add(row.sku));
+  console.log("loaded", tracked.size, "skus from database");
+}
+
+const INSERT_LISTINGS = `
+  INSERT INTO proxy_listings (sku, key, data)
+  SELECT sku, key, data FROM jsonb_to_recordset($1::jsonb) AS t(sku text, key text, data jsonb)
+  ON CONFLICT (sku, key) DO UPDATE SET data = EXCLUDED.data`;
+
+// Replaces everything stored for one SKU.
+async function save(sku, entry) {
+  const client = await pool.connect();
   try {
-    const raw = fs.readFileSync(p, "utf8");
-    const entry = JSON.parse(raw);
-    // v1 files were rewritten with every listing collapsed onto id=undefined.
-    if (entry.v !== 2) return null;
-    entry.listings = listingsToMap(entry.listings);
-    return entry;
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO proxy_skus VALUES ($1, $2, $3)
+       ON CONFLICT (sku) DO UPDATE SET appid = EXCLUDED.appid, created_at = EXCLUDED.created_at`,
+      [sku, entry.appid, Math.floor(entry.createdAt)]);
+    await client.query("DELETE FROM proxy_listings WHERE sku = $1", [sku]);
+    const rows = Array.from(entry.listings, ([key, l]) => toRow(sku, key, l));
+    await client.query(INSERT_LISTINGS, [JSON.stringify(rows, clean)]);
+    await client.query("COMMIT");
+    tracked.add(sku);
   } catch (err) {
-    console.error("load failed", sku, err.message);
-    return null;
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
 }
 
-function save(sku, entry) {
-  const toWrite = {
-    v: 2,
-    sku: entry.sku,
-    appid: entry.appid,
-    createdAt: entry.createdAt,
-    lastAccess: entry.lastAccess || Date.now(),
-    listings: Array.from(entry.listings.values()),
-  };
-  fs.writeFileSync(filePath(sku), JSON.stringify(toWrite));
+// Writes queued socket changes, everything waiting in one transaction.
+async function writePending() {
+  while (pending.size) {
+    const batch = pending;
+    pending = new Map();
+    const ops = Array.from(batch.values());
+    let client;
+    try {
+      client = await pool.connect();
+      await client.query("BEGIN");
+      // Snapshot listings have no id but socket ones do, so remove the seeded
+      // copy first. Otherwise the same listing shows up twice.
+      await client.query(
+        `DELETE FROM proxy_listings l
+         USING jsonb_to_recordset($1::jsonb) AS t(sku text, steamid text, intent text, item text)
+         WHERE l.sku = t.sku AND l.key LIKE 'fp|%'
+           AND l.data->>'steamid' = t.steamid AND l.data->>'intent' = t.intent
+           AND (t.intent <> 'sell' OR t.item IS NULL OR l.data->'item'->>'id' IS NULL
+                OR l.data->'item'->>'id' = t.item)`,
+        [JSON.stringify(ops, clean)]);
+      await client.query(
+        `DELETE FROM proxy_listings l
+         USING jsonb_to_recordset($1::jsonb) AS t(sku text, key text)
+         WHERE l.sku = t.sku AND l.key = t.key`,
+        [JSON.stringify(ops.filter((o) => !o.data), clean)]);
+      await client.query(INSERT_LISTINGS, [JSON.stringify(ops.filter((o) => o.data), clean)]);
+      await client.query("COMMIT");
+    } catch (err) {
+      console.error("db write failed, will retry:", err.message);
+      if (client) await client.query("ROLLBACK").catch(() => {});
+      for (const [k, op] of pending) batch.set(k, op); // newer changes win
+      pending = batch;
+      await new Promise((r) => setTimeout(r, 5000));
+    } finally {
+      if (client) client.release();
+    }
+  }
+}
+
+function flush() {
+  if (!writing) writing = writePending().finally(() => { writing = null; });
+  return writing;
 }
 
 function skuOf(item) {
@@ -123,39 +183,36 @@ function skuOf(item) {
   return item.marketName || item.name || item.baseName || null;
 }
 
-function upsert(listing) {
+function queue(listing, gone) {
   const sku = skuOf(listing && listing.item);
-  if (!sku) return;
-  const entry = load(sku);
-  if (!entry) return;
-  const key = listingKey(listing);
-  if (listing.status && listing.status !== "active") {
-    entry.listings.delete(key);
-  } else {
-    entry.listings.set(key, listing);
-  }
-  save(sku, entry);
+  if (!sku || !tracked.has(sku)) return;
+  const row = toRow(sku, listingKey(listing), gone ? null : listing);
+  const item = listing.item.id;
+  pending.set(sku + "\n" + row.key, {
+    ...row,
+    steamid: listing.steamid,
+    intent: listing.intent,
+    item: item == null ? null : String(item),
+  });
+}
+
+function upsert(listing) {
+  queue(listing, listing.status && listing.status !== "active");
 }
 
 function remove(listing) {
-  const sku = skuOf(listing && listing.item);
-  if (!sku) return;
-  const entry = load(sku);
-  if (!entry) return;
-  entry.listings.delete(listingKey(listing));
-  save(sku, entry);
+  queue(listing, true);
 }
 
-function snapshotResponse(sku) {
-  const entry = load(sku);
-  if (!entry) return null;
-  entry.lastAccess = Date.now();
-  save(sku, entry);
+async function snapshotResponse(sku) {
+  const meta = await pool.query("SELECT appid, created_at FROM proxy_skus WHERE sku = $1", [sku]);
+  if (!meta.rows.length) return null;
+  const r = await pool.query("SELECT data FROM proxy_listings WHERE sku = $1 ORDER BY position", [sku]);
   return {
-    listings: Array.from(entry.listings.values()),
-    appid: entry.appid,
-    sku: entry.sku,
-    createdAt: entry.createdAt,
+    listings: r.rows.map((row) => row.data),
+    appid: meta.rows[0].appid,
+    sku,
+    createdAt: Number(meta.rows[0].created_at),
   };
 }
 
@@ -185,6 +242,7 @@ function connect() {
       if (e.event === "listing-update") upsert(e.payload);
       else if (e.event === "listing-delete") remove(e.payload);
     }
+    flush();
   });
 
   ws.on("close", () => {
@@ -198,19 +256,16 @@ function connect() {
   });
 }
 
-connect();
-
 // --- http ---
 
 const app = express();
 
 app.get("/health", (_req, res) => {
   const mem = process.memoryUsage();
-  const skus = fs.readdirSync(DATA_DIR).filter(f => f.endsWith(".json")).length;
   pruneSeeds();
   res.json({
     ok: true,
-    skus,
+    skus: tracked.size,
     seedsInLastMinute: seedTimestamps.length,
     rssMB: Math.round(mem.rss / 1024 / 1024),
     heapMB: Math.round(mem.heapUsed / 1024 / 1024),
@@ -225,7 +280,13 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
 
   console.log("[req]", sku);
 
-  const cached = snapshotResponse(sku);
+  let cached;
+  try {
+    cached = await snapshotResponse(sku);
+  } catch (err) {
+    console.error("db read failed", err.message);
+    return res.status(502).json({ error: "database read failed" });
+  }
   if (cached) {
     const n = (cached.listings || []).length;
     console.log("[HIT]", sku, "listings:", n);
@@ -300,16 +361,30 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
       }
     });
     console.log("[SEED OK]", sku, "listings from upstream:", listings.length, "stored:", entry.listings.size);
-    save(sku, entry);
+    await save(sku, entry);
 
     res.set("X-Cache", "MISS");
-    return res.json(snapshotResponse(sku) || body);
+    return res.json((await snapshotResponse(sku)) || body);
   } catch (err) {
     console.error("seed failed", err.message);
     return res.status(502).json({ error: "seed failed" });
   }
 });
 
-app.listen(PORT, () => {
-  console.log("snapshot proxy listening on", PORT, "(disk cache + 6/min seed limit)");
+// Render sends SIGTERM before a restart or deploy: write what is pending.
+process.once("SIGTERM", async () => {
+  await flush();
+  process.exit(0);
 });
+
+initDb()
+  .then(() => {
+    connect();
+    app.listen(PORT, () => {
+      console.log("snapshot proxy listening on", PORT, "(database cache + 6/min seed limit)");
+    });
+  })
+  .catch((err) => {
+    console.error("database startup failed:", err.message);
+    process.exit(1);
+  });

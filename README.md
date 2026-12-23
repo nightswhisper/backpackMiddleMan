@@ -3,7 +3,7 @@
 A tiny service that:
 
 1. Holds one websocket open to `wss://ws.backpack.tf/events`.
-2. Caches active listings on **disk** (one JSON file per SKU in `./data/`) so memory stays flat.
+2. Caches active listings in **Postgres**, so they survive restarts.
 3. Answers `GET /api/classifieds/listings/snapshot?sku=...&appid=440` with the same JSON shape backpack.tf returns.
 4. Rate-limits its own seeds to 6 per minute. Cache hits are unlimited.
 
@@ -11,18 +11,16 @@ Your pricer only needs its base URL pointed at this service. No other code chang
 
 ## Rate limiting
 
-- Cache hit (SKU already on disk) → instant, no limit. Response has `X-Cache: HIT`.
+- Cache hit (SKU already stored) → instant, no limit. Response has `X-Cache: HIT`.
 - Cache miss (needs real backpack.tf seed) → limited to 6 per minute.
   If the limit is hit, the request **waits** until a seed slot is free, then seeds and returns.
   Your pricer just sees a slower response; it does not get an error.
   Response has `X-Cache: MISS`.
 
-## Memory control (Render free 512 MB)
+## Storage
 
-- Data lives in `./data/<sku>.json`. Almost nothing is kept in RAM.
-- Only SKUs that have been requested are stored.
-- SKUs not requested for 6 hours have their file deleted.
-- Hard cap of 400 SKUs; oldest files are deleted first.
+- Tables `proxy_skus` and `proxy_listings` are created on first start.
+- Only SKUs that have been requested are stored. No SKU cap and no expiry.
 - `/health` returns `{ ok, skus, seedsInLastMinute, rssMB, heapMB, ws }`.
 
 ## Deploy on Render (free, no card)
@@ -35,9 +33,9 @@ Your pricer only needs its base URL pointed at this service. No other code chang
    - **Build command**: `npm install`
    - **Start command**: `npm start`
    - **Instance type**: Free
-5. Add one environment variable:
-   - Key: `BPTF_TOKEN`
-   - Value: your backpack.tf user token
+5. Add two environment variables:
+   - `BPTF_TOKEN`: your backpack.tf user token
+   - `DATABASE_URL`: your Aiven service URI, ending in `?sslmode=require` (never commit it)
 6. Deploy. When the logs say `websocket open` and `snapshot proxy listening`, it is ready.
 
 ## Point the pricer at it
@@ -58,5 +56,5 @@ Everything else stays the same. You can run the pricer at a high speed (e.g. 30/
 
 ## Notes
 
-- If the service restarts, the `./data` folder is empty (Render free disk is ephemeral) and the next request for each SKU seeds again.
+- Stored listings are kept across restarts. Socket events missed while the service was down are not recovered.
 - `/health` shows current SKU count, seeds used in the last minute, and memory.
