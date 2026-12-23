@@ -286,13 +286,18 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
     const body = await r.json();
     const listings = body.listings || [];
     const sample = listings.slice(0, 3).map(l => ({
+      id: l.id,
+      status: l.status,
       intent: l.intent,
       price: l.price,
       currencies: l.currencies,
-      steamid: l.steamid
+      steamid: l.steamid,
+      hasDetails: !!l.details
     }));
     console.log("[SEED RESP]", sku, "upstream listings:", listings.length, "sample:", JSON.stringify(sample));
 
+    // Store every listing backpack.tf returned. No status or id filtering here.
+    // The pricer does its own filtering (own bots, bait, etc.).
     const entry = {
       listings: new Map(),
       appid,
@@ -300,12 +305,11 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
       createdAt: body.createdAt || Math.floor(Date.now() / 1000),
       lastAccess: Date.now(),
     };
-    for (const listing of listings) {
-      if (!listing.status || listing.status === "active") {
-        entry.listings.set(listing.id, listing);
-      }
-    }
-    console.log("[SEED OK]", sku, "listings from upstream:", listings.length, "active stored:", entry.listings.size);
+    listings.forEach((listing, i) => {
+      const key = listing.id != null ? String(listing.id) : ("idx-" + i);
+      entry.listings.set(key, listing);
+    });
+    console.log("[SEED OK]", sku, "listings from upstream:", listings.length, "stored:", entry.listings.size);
     save(sku, entry);
 
     res.set("X-Cache", "MISS");
