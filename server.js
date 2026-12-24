@@ -19,7 +19,9 @@
 //
 // - No SKU cap and no expiry.
 // - If no new item has been requested for an hour, stored items are re-fetched
-//   one at a time (6 per minute), oldest first.
+//   one at a time (2 per minute), oldest first.
+// - To save bandwidth, only changed listings are written to the database, and
+//   socket changes are sent in one batch every FLUSH_SECONDS (default 30).
 
 const express = require("express");
 const WebSocket = require("ws");
@@ -31,6 +33,8 @@ const WS_URL = "wss://ws.backpack.tf/events";
 const SNAPSHOT_URL = "https://backpack.tf/api/classifieds/listings/snapshot";
 
 const SEEDS_PER_MINUTE = 6;
+const REFRESHES_PER_MINUTE = 2;
+const FLUSH_SECONDS = Number(process.env.FLUSH_SECONDS) || 30;
 const SEED_WINDOW_MS = 60 * 1000;
 const IDLE_BEFORE_REFRESH_MS = 60 * 60 * 1000;
 let lastNewItemAt = Date.now();
@@ -88,6 +92,16 @@ function clean(_k, v) {
   return typeof v === "string" ? v.replace(/\u0000/g, "").toWellFormed() : v;
 }
 
+// What the pricer reads from a listing. Bumps and timestamps are ignored, so a
+// re-posted listing with the same content is not written again.
+function sameAs(l) {
+  const c = l.currencies || {};
+  const currencies = Object.keys(c).sort().filter((k) => c[k]).map((k) => k + ":" + c[k]).join(",");
+  return [l.steamid, l.intent, currencies, clean("", l.details || "")].join("|");
+}
+
+const written = new Map(); // sku -> (key -> sameAs) for rows the socket wrote
+
 function toRow(sku, key, listing) {
   return { sku, key: clean("", key), data: listing };
 }
@@ -117,7 +131,7 @@ const INSERT_LISTINGS = `
   SELECT sku, key, data FROM jsonb_to_recordset($1::jsonb) AS t(sku text, key text, data jsonb)
   ON CONFLICT (sku, key) DO UPDATE SET data = EXCLUDED.data`;
 
-// Replaces everything stored for one SKU.
+// Makes the stored rows match a snapshot, sending only the differences.
 async function save(sku, entry) {
   const client = await pool.connect();
   try {
@@ -127,10 +141,24 @@ async function save(sku, entry) {
        ON CONFLICT (sku) DO UPDATE SET appid = EXCLUDED.appid,
          created_at = EXCLUDED.created_at, synced_at = EXCLUDED.synced_at`,
       [sku, entry.appid, Math.floor(entry.createdAt), Date.now()]);
-    await client.query("DELETE FROM proxy_listings WHERE sku = $1", [sku]);
-    const rows = Array.from(entry.listings, ([key, l]) => toRow(sku, key, l));
-    await client.query(INSERT_LISTINGS, [JSON.stringify(rows, clean)]);
+    const old = await client.query("SELECT key, data FROM proxy_listings WHERE sku = $1", [sku]);
+    const unused = new Map(); // sameAs -> keys of stored rows
+    for (const { key, data } of old.rows) {
+      const same = sameAs(data);
+      if (!unused.has(same)) unused.set(same, []);
+      unused.get(same).push(key);
+    }
+    const add = [];
+    for (const [key, l] of entry.listings) {
+      const match = unused.get(sameAs(l));
+      if (match && match.length) match.shift(); // already stored
+      else add.push(toRow(sku, key, l));
+    }
+    const drop = [].concat(...unused.values());
+    if (drop.length) await client.query("DELETE FROM proxy_listings WHERE sku = $1 AND key = ANY($2)", [sku, drop]);
+    if (add.length) await client.query(INSERT_LISTINGS, [JSON.stringify(add, clean)]);
     await client.query("COMMIT");
+    written.delete(sku);
     tracked.add(sku);
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
@@ -140,42 +168,49 @@ async function save(sku, entry) {
   }
 }
 
-// Writes queued socket changes, everything waiting in one transaction.
+// Writes the socket changes collected since the last flush in one transaction.
 async function writePending() {
-  while (pending.size) {
-    const batch = pending;
-    pending = new Map();
-    const ops = Array.from(batch.values());
-    let client;
-    try {
-      client = await pool.connect();
-      await client.query("BEGIN");
-      // Snapshot listings have no id but socket ones do, so remove the seeded
-      // copy first. Otherwise the same listing shows up twice.
-      await client.query(
-        `DELETE FROM proxy_listings l
-         USING jsonb_to_recordset($1::jsonb) AS t(sku text, steamid text, intent text, item text)
-         WHERE l.sku = t.sku AND l.key LIKE 'fp|%'
-           AND l.data->>'steamid' = t.steamid AND l.data->>'intent' = t.intent
-           AND (t.intent <> 'sell' OR t.item IS NULL OR l.data->'item'->>'id' IS NULL
-                OR l.data->'item'->>'id' = t.item)`,
-        [JSON.stringify(ops, clean)]);
+  if (!pending.size) return;
+  const batch = pending;
+  pending = new Map();
+  const ops = Array.from(batch.values());
+  ops.forEach((o) => written.get(o.sku)?.delete(o.key));
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    // Snapshot listings have no id but socket ones do, so remove the seeded
+    // copy first. Otherwise the same listing shows up twice.
+    await client.query(
+      `DELETE FROM proxy_listings l
+       USING jsonb_to_recordset($1::jsonb) AS t(sku text, steamid text, intent text, item text)
+       WHERE l.sku = t.sku AND l.key LIKE 'fp|%'
+         AND l.data->>'steamid' = t.steamid AND l.data->>'intent' = t.intent
+         AND (t.intent <> 'sell' OR t.item IS NULL OR l.data->'item'->>'id' IS NULL
+              OR l.data->'item'->>'id' = t.item)`,
+      [JSON.stringify(ops.map(({ sku, steamid, intent, item }) => ({ sku, steamid, intent, item })), clean)]);
+    const gone = ops.filter((o) => !o.data).map(({ sku, key }) => ({ sku, key }));
+    if (gone.length) {
       await client.query(
         `DELETE FROM proxy_listings l
          USING jsonb_to_recordset($1::jsonb) AS t(sku text, key text)
          WHERE l.sku = t.sku AND l.key = t.key`,
-        [JSON.stringify(ops.filter((o) => !o.data), clean)]);
-      await client.query(INSERT_LISTINGS, [JSON.stringify(ops.filter((o) => o.data), clean)]);
-      await client.query("COMMIT");
-    } catch (err) {
-      console.error("db write failed, will retry:", err.message);
-      if (client) await client.query("ROLLBACK").catch(() => {});
-      for (const [k, op] of pending) batch.set(k, op); // newer changes win
-      pending = batch;
-      await new Promise((r) => setTimeout(r, 5000));
-    } finally {
-      if (client) client.release();
+        [JSON.stringify(gone, clean)]);
     }
+    const rows = ops.filter((o) => o.data).map(({ sku, key, data }) => ({ sku, key, data }));
+    if (rows.length) await client.query(INSERT_LISTINGS, [JSON.stringify(rows, clean)]);
+    await client.query("COMMIT");
+    for (const { sku, key, data } of rows) {
+      if (!written.has(sku)) written.set(sku, new Map());
+      written.get(sku).set(key, sameAs(data));
+    }
+  } catch (err) {
+    console.error("db write failed, will retry:", err.message);
+    if (client) await client.query("ROLLBACK").catch(() => {});
+    for (const [k, op] of pending) batch.set(k, op); // newer changes win
+    pending = batch;
+  } finally {
+    if (client) client.release();
   }
 }
 
@@ -199,13 +234,46 @@ function skuOf(item) {
   return item.name || item.marketName || item.baseName || null;
 }
 
+// Socket listings carry a lot the pricer never reads (seller profile, images,
+// price data). Keep a snapshot-style listing with only the useful fields.
+function slim(l) {
+  const item = l.item || {};
+  const attributes = (Array.isArray(item.attributes) ? item.attributes : [])
+    .filter((a) => a && a.defindex != null)
+    .map(({ defindex, float_value, value }) => ({
+      defindex, float_value, value: typeof value === "object" ? undefined : value,
+    }));
+  return {
+    id: l.id,
+    steamid: l.steamid,
+    intent: l.intent,
+    currencies: l.currencies,
+    details: l.details,
+    offers: l.tradeOffersPreferred ? 1 : 0,
+    buyout: l.buyoutOnly ? 1 : 0,
+    price: l.value && l.value.raw,
+    timestamp: l.listedAt,
+    bump: l.bumpedAt,
+    item: {
+      id: item.id,
+      defindex: item.defindex,
+      name: item.name,
+      quality: item.quality && item.quality.id !== undefined ? item.quality.id : item.quality,
+      attributes: attributes.length ? attributes : undefined,
+    },
+  };
+}
+
 function queue(listing, gone) {
   const sku = skuOf(listing && listing.item);
   if (!sku || !tracked.has(sku)) return;
-  const row = toRow(sku, listingKey(listing), gone ? null : listing);
+  const key = clean("", listingKey(listing));
+  const id = sku + "\n" + key;
+  // nothing the pricer reads has changed since we last wrote it
+  if (!gone && !pending.has(id) && written.get(sku)?.get(key) === sameAs(listing)) return;
   const item = listing.item.id;
-  pending.set(sku + "\n" + row.key, {
-    ...row,
+  pending.set(id, {
+    ...toRow(sku, key, gone ? null : slim(listing)),
     steamid: listing.steamid,
     intent: listing.intent,
     item: item == null ? null : String(item),
@@ -319,7 +387,6 @@ function connect() {
       if (e.event === "listing-update") upsert(e.payload);
       else if (e.event === "listing-delete") remove(e.payload);
     }
-    flush();
   });
 
   ws.on("close", () => {
@@ -437,6 +504,7 @@ app.get("/api/classifieds/listings/snapshot", async (req, res) => {
 
 // Render sends SIGTERM before a restart or deploy: write what is pending.
 process.once("SIGTERM", async () => {
+  await writing;
   await flush();
   process.exit(0);
 });
@@ -444,7 +512,8 @@ process.once("SIGTERM", async () => {
 initDb()
   .then(() => {
     connect();
-    setInterval(refreshOne, SEED_WINDOW_MS / SEEDS_PER_MINUTE);
+    setInterval(refreshOne, SEED_WINDOW_MS / REFRESHES_PER_MINUTE);
+    setInterval(flush, FLUSH_SECONDS * 1000);
     app.listen(PORT, () => {
       console.log("snapshot proxy listening on", PORT, "(database cache + 6/min seed limit)");
     });
