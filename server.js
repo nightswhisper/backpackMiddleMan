@@ -21,7 +21,8 @@
 // - If no new item has been requested for an hour, stored items are re-fetched
 //   one at a time (2 per minute), oldest first.
 // - To save bandwidth, only changed listings are written to the database, and
-//   socket changes are sent in one batch every FLUSH_SECONDS (default 30).
+//   socket changes are sent in one batch every FLUSH_SECONDS (default 300).
+//   Responses include changes still waiting, so they are not out of date.
 
 const express = require("express");
 const WebSocket = require("ws");
@@ -34,7 +35,7 @@ const SNAPSHOT_URL = "https://backpack.tf/api/classifieds/listings/snapshot";
 
 const SEEDS_PER_MINUTE = 6;
 const REFRESHES_PER_MINUTE = 2;
-const FLUSH_SECONDS = Number(process.env.FLUSH_SECONDS) || 30;
+const FLUSH_SECONDS = Number(process.env.FLUSH_SECONDS) || 300;
 const SEED_WINDOW_MS = 60 * 1000;
 const IDLE_BEFORE_REFRESH_MS = 60 * 60 * 1000;
 let lastNewItemAt = Date.now();
@@ -86,6 +87,7 @@ function listingKey(l) {
 const tracked = new Set(); // SKUs in the database, so other events cost no query
 let pending = new Map();   // socket changes not yet written
 let writing = null;
+let inflight = new Map();  // changes being written right now
 
 // Postgres rejects NUL characters and broken surrogate pairs.
 function clean(_k, v) {
@@ -124,6 +126,12 @@ async function initDb() {
   const r = await pool.query("SELECT sku FROM proxy_skus");
   r.rows.forEach((row) => tracked.add(row.sku));
   console.log("loaded", tracked.size, "skus from database");
+  // remember what is stored, so re-posts are not written again after a restart
+  const s = await pool.query("SELECT sku, key, data FROM proxy_listings WHERE key LIKE 'id:%'");
+  for (const { sku, key, data } of s.rows) {
+    if (!written.has(sku)) written.set(sku, new Map());
+    written.get(sku).set(key, sameAs(data));
+  }
 }
 
 const INSERT_LISTINGS = `
@@ -149,16 +157,19 @@ async function save(sku, entry) {
       unused.get(same).push(key);
     }
     const add = [];
+    const kept = new Map();
     for (const [key, l] of entry.listings) {
       const match = unused.get(sameAs(l));
-      if (match && match.length) match.shift(); // already stored
-      else add.push(toRow(sku, key, l));
+      if (match && match.length) {
+        const stored = match.shift(); // already stored
+        if (stored.startsWith("id:")) kept.set(stored, sameAs(l));
+      } else add.push(toRow(sku, key, l));
     }
     const drop = [].concat(...unused.values());
     if (drop.length) await client.query("DELETE FROM proxy_listings WHERE sku = $1 AND key = ANY($2)", [sku, drop]);
     if (add.length) await client.query(INSERT_LISTINGS, [JSON.stringify(add, clean)]);
     await client.query("COMMIT");
-    written.delete(sku);
+    written.set(sku, kept);
     tracked.add(sku);
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
@@ -173,6 +184,7 @@ async function writePending() {
   if (!pending.size) return;
   const batch = pending;
   pending = new Map();
+  inflight = batch;
   const ops = Array.from(batch.values());
   ops.forEach((o) => written.get(o.sku)?.delete(o.key));
   let client;
@@ -210,6 +222,7 @@ async function writePending() {
     for (const [k, op] of pending) batch.set(k, op); // newer changes win
     pending = batch;
   } finally {
+    inflight = new Map();
     if (client) client.release();
   }
 }
@@ -270,7 +283,11 @@ function queue(listing, gone) {
   const key = clean("", listingKey(listing));
   const id = sku + "\n" + key;
   // nothing the pricer reads has changed since we last wrote it
-  if (!gone && !pending.has(id) && written.get(sku)?.get(key) === sameAs(listing)) return;
+  // This also cancels a waiting change, such as a delete followed by a re-post.
+  if (!gone && written.get(sku)?.get(key) === sameAs(listing)) {
+    pending.delete(id);
+    return;
+  }
   const item = listing.item.id;
   pending.set(id, {
     ...toRow(sku, key, gone ? null : slim(listing)),
@@ -305,13 +322,30 @@ function remove(listing) {
   queue(listing, true);
 }
 
+// Applies changes not yet in the database to the rows read from it.
+function overlay(rows, ops) {
+  for (const op of ops) {
+    rows = rows.filter(({ key, data }) => !(key.startsWith("fp|")
+      && String(data.steamid) === String(op.steamid) && data.intent === op.intent
+      && (op.intent !== "sell" || op.item == null || data.item?.id == null || String(data.item.id) === op.item)));
+    const i = rows.findIndex((r) => r.key === op.key);
+    if (!op.data) {
+      if (i >= 0) rows.splice(i, 1);
+    } else if (i >= 0) rows[i] = { key: op.key, data: op.data };
+    else rows.push({ key: op.key, data: op.data });
+  }
+  return rows;
+}
+
 async function snapshotResponse(sku) {
+  // taken before reading, so a flush in between cannot hide a change
+  const waiting = [...inflight.values(), ...pending.values()].filter((o) => o.sku === sku);
   const meta = await pool.query("SELECT appid, created_at FROM proxy_skus WHERE sku = $1", [sku]);
   if (!meta.rows.length) return null;
-  const r = await pool.query("SELECT data FROM proxy_listings WHERE sku = $1 ORDER BY position", [sku]);
+  const r = await pool.query("SELECT key, data FROM proxy_listings WHERE sku = $1 ORDER BY position", [sku]);
   return {
     // backpack.tf snapshots have no listing id, so leave it out
-    listings: r.rows.map(({ data: { id, ...listing } }) => listing),
+    listings: overlay(r.rows, waiting).map(({ data: { id, ...listing } }) => listing),
     appid: meta.rows[0].appid,
     sku,
     createdAt: Number(meta.rows[0].created_at),
